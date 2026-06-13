@@ -35,6 +35,8 @@ def compile(python_script, runtime_hex_path, robot_type, path_to_store):
     elif robot_type == "microbit-v2":
         micropython_hex = embed_fs_uhex(hexScript, bytefunc(python_script))
     elif robot_type == "calliope-v3":
+        if not has_universal_target(hexScript, _MICROBIT_ID_V2):
+            raise ValueError("calliope-v3-runtime.hex must be a Universal Hex containing target 0x9903")
         lib_path = Path(runtime_hex_path)/"pythonLibraries"
         combined_script = import_external_libraries(lib_path, python_script)
         micropython_hex = embed_fs_uhex(hexScript, bytefunc(combined_script))
@@ -44,6 +46,28 @@ def compile(python_script, runtime_hex_path, robot_type, path_to_store):
     if not path_to_store:
         print(micropython_hex)
     # path_to_store for later use, storing the hex in the file system like other token based plugins do
+
+def has_universal_target(runtime_hex, target_id):
+    target_id = target_id.lower()
+
+    for line in runtime_hex.splitlines():
+        line = line.strip()
+
+        if len(line) < 11 or not line.startswith(":"):
+            continue
+
+        record_type = line[7:9].lower()
+
+        if record_type != "0a":
+            continue
+
+        byte_count = int(line[1:3], 16)
+        data = line[9:9 + byte_count * 2].lower()
+
+        if data.startswith(target_id):
+            return True
+
+    return False
 
 def import_external_libraries(lib_path, python_script):
     import_map = extract_imported_imports_and_filenames(python_script)
@@ -249,40 +273,121 @@ def script_to_fs(script):
         scratch_ihex = scratch_ihex[ela_record_len:]
     return fs_ihex + "\n" + scratch_ihex + "\n"
 
+def ihex_record_type(line):
+    return int(line[7:9], 16)
+
+def ihex_record_length(line):
+    return int(line[1:3], 16)
+
+def ihex_record_address(line):
+    return int(line[3:7], 16)
+
+def uhex_target_id(line):
+    if ihex_record_type(line) != 0x0A:
+        return None
+    if ihex_record_length(line) < 2:
+        return None
+    return line[9:13].lower()
+
+def remove_fs_from_uhex_target(runtime_hex, target_id, fs_start, fs_end):
+    target_id = target_id.lower()
+    lines = runtime_hex.splitlines()
+    output = []
+    current_target = None
+    upper_address = 0
+
+    for line in lines:
+        stripped = line.strip()
+
+        if len(stripped) < 11 or not stripped.startswith(":"):
+            output.append(line)
+            continue
+
+        record_type = ihex_record_type(stripped)
+
+        if record_type == 0x0A:
+            current_target = uhex_target_id(stripped)
+            upper_address = 0
+            output.append(line)
+            continue
+
+        if record_type == 0x0B:
+            current_target = None
+            upper_address = 0
+            output.append(line)
+            continue
+
+        if record_type == 0x04:
+            upper_address = int(stripped[9:13], 16) << 16
+            output.append(line)
+            continue
+
+        if record_type == 0x02:
+            upper_address = int(stripped[9:13], 16) << 4
+            output.append(line)
+            continue
+
+        if current_target == target_id and record_type in (0x00, 0x0D):
+            length = ihex_record_length(stripped)
+            address = upper_address + ihex_record_address(stripped)
+            end_address = address + length
+
+            if address <= fs_end and end_address > fs_start:
+                continue
+
+        output.append(line)
+
+    return "\n".join(output) + "\n"
+
+def insert_before_target_uicr(runtime_hex, target_id, insert_hex):
+    target_id = target_id.lower()
+    lines = runtime_hex.splitlines()
+    insert_lines = insert_hex.splitlines()
+    current_target = None
+    insert_index = -1
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        if len(stripped) < 11 or not stripped.startswith(":"):
+            continue
+
+        record_type = ihex_record_type(stripped)
+
+        if record_type == 0x0A:
+            current_target = uhex_target_id(stripped)
+            continue
+
+        if record_type == 0x0B:
+            current_target = None
+            continue
+
+        if current_target == target_id and stripped.upper() == ":020000041000EA":
+            insert_index = i
+            break
+
+    if insert_index < 0:
+        raise ValueError("Runtime hex does not contain UICR marker inside target 0x" + target_id)
+
+    return "\n".join(lines[:insert_index] + insert_lines + lines[insert_index:]) + "\n"
+
 def embed_fs_uhex(runtime_hex, python_code=None):
-    """
-    Given a string representing a MicroPython Universal Hex, it will embed a
-    Python script encoded into the MicroPython filesystem for each of the
-    Universal Hex sections, as the Universal Hex will contain a section for
-    micro:bit V1 and a section for micro:bit V2.
-
-    More information about the Universal Hex format:
-    https://github.com/microbit-foundation/spec-universal-hex
-
-    Returns a string of the Universal Hex with the embedded filesystem.
-
-    Will raise a ValueError if the Universal Hex doesn't follow the expected
-    format.
-
-    If the python_code is missing, it will return the unmodified
-    runtime_hex.
-    """
     if not python_code:
         return runtime_hex
+
     python_code = strfunc(python_code)
 
-    # For the V2 section we add the Python code to the filesystem
     fs_hex = script_to_fs(python_code)
     fs_hex = pad_hex_string(fs_hex)
-    # In all Sections the fs will be placed at the end of the hex, right
-    # before the UICR, this is for compatibility with all DAPLink versions.
-    # V2: SoftDevice + MicroPython + regions table + fs + bootloader + UICR
-    # V2 can manage the hex out of order.
-    # We find the UICR records in the hex file by looking for an Extended
-    # Linear Address record with value 0x1000 (:020000041000EA).
-    uicr_i = runtime_hex.rfind(':020000041000EA')
-    # Now we know where to inject the fs hex block
-    return runtime_hex[:uicr_i] + fs_hex + runtime_hex[uicr_i:]
+
+    runtime_hex = remove_fs_from_uhex_target(
+        runtime_hex,
+        _MICROBIT_ID_V2,
+        _FS_START_ADDR_V2,
+        _FS_END_ADDR_V2
+    )
+
+    return insert_before_target_uicr(runtime_hex, _MICROBIT_ID_V2, fs_hex)
 
 
 def embed_hex(runtime_hex, python_hex=None):
